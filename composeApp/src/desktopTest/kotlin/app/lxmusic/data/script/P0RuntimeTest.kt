@@ -176,7 +176,15 @@ class P0RuntimeTest {
             send(EVENT_NAMES.inited, { sources: { wy: { name: md5 + '|' + b64 + '|' + decoded + '|' + viaUtils, type: 'music', actions: ['musicUrl'], qualitys: ['128k'] } } });
             on(EVENT_NAMES.request, function () {
               return new Promise(function (resolve) {
-                setTimeout(function () { resolve('https://cdn.example.test/timeout?iv=' + intervalCount); }, 30);
+                let tries = 0;
+                const check = function () {
+                  if (intervalCount >= 2 || ++tries > 200) {
+                    resolve('https://cdn.example.test/timeout?iv=' + intervalCount);
+                  } else {
+                    setTimeout(check, 5);
+                  }
+                };
+                setTimeout(check, 5);
               });
             });
         """.trimIndent()

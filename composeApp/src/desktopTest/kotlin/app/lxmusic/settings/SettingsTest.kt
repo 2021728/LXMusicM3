@@ -135,7 +135,7 @@ class SettingsTest {
     }
 
     @Test
-    fun sourceCatalogComputesIntersectionAndOrderAndRateLimitConfig() = runBlocking {
+    fun sourceCatalogComputesUnionAndOrderAndRateLimitConfig() = runBlocking {
         val repo = SettingsRepository(InMemorySettingsStore())
         repo.initialize()
         val decls = listOf(
@@ -149,8 +149,11 @@ class SettingsTest {
                 sourceCard("tx", "QQ音乐", setOf(LxQuality.FLAC, LxQuality.Q320, LxQuality.Q128)),
             ),
         )
-        // 默认：两源启用 → 交集为 FLAC/Q320/Q128，且按偏好顺序排序
-        assertEquals(listOf(LxQuality.FLAC, LxQuality.Q320, LxQuality.Q128), SourceCatalog.availableQualities(state, repo))
+        // 默认：两源启用 → 并集为四档（即使 tx 未声明 FLAC24，wy 声明了也要显示），且按偏好顺序排序
+        assertEquals(
+            listOf(LxQuality.FLAC24, LxQuality.FLAC, LxQuality.Q320, LxQuality.Q128),
+            SourceCatalog.availableQualities(state, repo),
+        )
         // 未知档位只展示，不进回退链
         assertEquals(setOf("hires", "atmos"), state.scripts[0].sources[0].unknownQualities.toSet())
         // 启用源顺序遵循 source.order
@@ -158,14 +161,17 @@ class SettingsTest {
         assertTrue(repo.set(SettingKeys.SOURCE_ORDER, JsonArray(listOf(JsonPrimitive("tx"), JsonPrimitive("wy")))).isSuccess)
         assertEquals(listOf("tx", "wy"), SourceCatalog.enabledSources(state.scripts, repo).map { it.sourceKey })
 
-        // 关闭 tx 后只剩 wy：交集包含 FLAC24
+        // 关闭 tx 后只剩 wy：并集仍为四档
         assertTrue(repo.setBool(SettingKeys.sourceEnabled("tx"), false).isSuccess)
         assertEquals(
             listOf(LxQuality.FLAC24, LxQuality.FLAC, LxQuality.Q320, LxQuality.Q128),
             SourceCatalog.availableQualities(state, repo),
         )
-        // 关闭 wy 的 FLAC24 档位覆盖 → 有效档位子集，交集不含 FLAC24
+        // 关闭 wy 的 FLAC24 档位覆盖 → wy 有效档位子集，tx 已禁用，并集不再含 FLAC24
         assertTrue(repo.setBool(SettingKeys.sourceQuality("wy", LxQuality.FLAC24), false).isSuccess)
+        assertEquals(listOf(LxQuality.FLAC, LxQuality.Q320, LxQuality.Q128), SourceCatalog.availableQualities(state, repo))
+        // 重新启用 tx：并集仍为 FLAC/Q320/Q128（两源皆无 FLAC24）
+        assertTrue(repo.setBool(SettingKeys.sourceEnabled("tx"), true).isSuccess)
         assertEquals(listOf(LxQuality.FLAC, LxQuality.Q320, LxQuality.Q128), SourceCatalog.availableQualities(state, repo))
         val wy = SourceCatalog.enabledSources(state.scripts, repo).first()
         assertEquals(setOf(LxQuality.FLAC, LxQuality.Q320, LxQuality.Q128), wy.effectiveQualities)

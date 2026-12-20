@@ -148,7 +148,7 @@ object SettingsSchemaBuilder {
             type = SettingType.ORDERED_LIST,
             category = SettingCategory.DOWNLOAD,
             title = "音质偏好顺序",
-            description = "从高到低依次尝试；只与当前启用音源的有效档位求交集。",
+            description = "从高到低依次尝试；与当前启用音源的有效档位求并集后展示可选档位。",
             defaultValue = JsonArray(qualityKeys.map { JsonPrimitive(it) }),
             validator = SettingValidators.stringList(qualityKeys, minItems = 1),
             options = LxQuality.entries.map { SelectOption(it.lxKey, it.lxKey) },
@@ -364,7 +364,7 @@ object SettingsSchemaBuilder {
                     type = SettingType.TOGGLE,
                     category = SettingCategory.SOURCE,
                     title = "启用音源：${source.name}（${source.key}）",
-                    description = "关闭后该音源不参与下载与档位交集计算。",
+                    description = "关闭后该音源不参与下载与档位并集计算。",
                     defaultValue = JsonPrimitive(true),
                 ),
             )

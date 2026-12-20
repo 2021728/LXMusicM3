@@ -102,7 +102,8 @@ class DownloadController(
     val state: StateFlow<DownloadsUiState> = _state.asStateFlow()
 
     private val runtimes = LinkedHashMap<String, TaskRuntime>()
-    private val started = HashSet<String>()
+    /** 已启动但任务状态可能还停留在 QUEUED 的 id（仅调度器协程读写），用于准确计算并发并避免超发。 */
+    private val launched = HashSet<String>()
     private val signal = Channel<Unit>(Channel.CONFLATED)
     private var schedulerJob: Job? = null
     private var counter = 0
@@ -146,28 +147,45 @@ class DownloadController(
         song: Song,
         preferredOrder: List<LxQuality>? = null,
         sourceChoices: List<SourceChoice>? = null,
-    ): String {
+    ): String = enqueueMany(listOf(song), preferredOrder, sourceChoices).single()
+
+    /**
+     * 批量入队（如一键下载歌单全部歌曲）：所有任务共享同一档位偏好顺序与启用源快照，
+     * 仅触发一次状态更新与历史持久化；按传入歌曲顺序依次执行。
+     */
+    fun enqueueMany(
+        songs: List<Song>,
+        preferredOrder: List<LxQuality>? = null,
+        sourceChoices: List<SourceChoice>? = null,
+    ): List<String> {
+        if (songs.isEmpty()) return emptyList()
         val now = clock()
-        val id = "dl-${now.toString(36)}-${(++counter).toString(36)}-${kotlin.random.Random.nextInt(1000, 9999)}"
         val order = (preferredOrder?.takeIf { it.isNotEmpty() } ?: settingsPreferredOrder()).distinct()
         val sources = sourceChoices ?: SourceCatalog.enabledSources(scripts.value.scripts, settings)
-        runtimes[id] = TaskRuntime(song, sources, order)
-        val task = DownloadTaskState(
-            id = id,
-            songUid = song.uid,
-            title = song.title,
-            artists = song.artists,
-            album = song.album,
-            status = DownloadStatus.QUEUED,
-            stage = "排队中",
-            createdAt = now,
-            updatedAt = now,
-        )
-        _state.update { it.copy(tasks = listOf(task) + it.tasks) }
+        val created = songs.map { song ->
+            val id = nextTaskId(now)
+            runtimes[id] = TaskRuntime(song, sources, order)
+            DownloadTaskState(
+                id = id,
+                songUid = song.uid,
+                title = song.title,
+                artists = song.artists,
+                album = song.album,
+                status = DownloadStatus.QUEUED,
+                stage = "排队中",
+                createdAt = now,
+                updatedAt = now,
+            )
+        }
+        // tasks 列表头部为最新；调度器从尾部取最早排队的任务（FIFO），故倒序前置保证按歌曲顺序执行
+        _state.update { it.copy(tasks = created.asReversed() + it.tasks) }
         persistHistory()
         signal.trySend(Unit)
-        return id
+        return created.map { it.id }
     }
+
+    private fun nextTaskId(now: Long): String =
+        "dl-${now.toString(36)}-${(++counter).toString(36)}-${kotlin.random.Random.nextInt(1000, 9999)}"
 
     private fun settingsPreferredOrder(): List<LxQuality> {
         val list = settings.stringList(SettingKeys.PREFERRED_ORDER)
@@ -179,11 +197,15 @@ class DownloadController(
     private suspend fun schedulerLoop() {
         while (true) {
             val snapshot = _state.value
+            val byId = snapshot.tasks.associateBy { it.id }
+            // 状态已离开 QUEUED（或任务已被移除）的 id 不再计入待启动
+            launched.retainAll { id -> byId[id]?.status == DownloadStatus.QUEUED }
             val concurrency = settings.int(SettingKeys.CONCURRENCY, 2).coerceIn(1, 4)
-            val running = snapshot.tasks.count { !it.status.isTerminal && it.status != DownloadStatus.QUEUED }
-            val next = snapshot.tasks.lastOrNull { it.status == DownloadStatus.QUEUED && it.id !in started }
+            val running = snapshot.tasks.count { !it.status.isTerminal && it.status != DownloadStatus.QUEUED } +
+                launched.count { id -> byId[id]?.status == DownloadStatus.QUEUED }
+            val next = snapshot.tasks.lastOrNull { it.status == DownloadStatus.QUEUED && it.id !in launched }
             if (next != null && running < concurrency) {
-                started.add(next.id)
+                launched.add(next.id)
                 scope.launch { runTask(next.id) }
                 continue
             }
@@ -195,7 +217,6 @@ class DownloadController(
         val runtime = runtimes[id]
         val task = _state.value.tasks.firstOrNull { it.id == id }
         if (runtime == null || task == null) {
-            started.remove(id)
             return
         }
         try {
@@ -255,7 +276,6 @@ class DownloadController(
                 )
             }
         } finally {
-            started.remove(id)
             persistHistory()
             signal.trySend(Unit)
         }
@@ -332,7 +352,6 @@ class DownloadController(
         runtimes[id] ?: return
         val task = _state.value.tasks.firstOrNull { it.id == id } ?: return
         if (!task.status.isTerminal || task.status == DownloadStatus.TAG_VERIFY_FAILED) return
-        started.remove(id)
         updateTask(id) {
             it.copy(
                 status = DownloadStatus.QUEUED,
@@ -471,7 +490,6 @@ class DownloadController(
         removed.forEach { task ->
             task.retainedTempPath?.let { runCatching { fileSystem.delete(it.toPath(), mustExist = false) } }
             runtimes.remove(task.id)
-            started.remove(task.id)
         }
         val removeIds = removed.map { it.id }.toSet()
         _state.update { s -> s.copy(tasks = s.tasks.filterNot { it.id in removeIds }, runningCount = 0) }

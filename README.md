@@ -19,14 +19,14 @@ Material 3 共享 UI；音频地址只由洛雪自定义源脚本返回，网易
 
 - **脚本沙箱与限流**：QuickJS（quickjs-kt 1.1.3）；兼容 `lx.on/send/request/utils`、`console`、定时器、`Buffer`、`rawScript`、`lx.env/version`；`__lxRequest` 按 sourceKey 令牌桶（默认 120 次/分、burst 30），配置修改即时生效。
 - **网易云元数据与登录**：WEAPI 加密（encSecKey 严格 256 位 hex）；搜索、我的歌单、歌单详情、歌曲详情、歌词/翻译；扫码登录（801/802/803/800/8821，固定 `os=pc; appver=3.1.17`、1.2s 轮询、803 双路读取 Cookie）；手动导入 Cookie 降级入口；`account.profile` 校验非空才落盘；凭据桌面 DPAPI / Android Keystore AES-GCM 加密；歌单链接 5 种形态解析。
-- **回退下载引擎**：偏好顺序 ∩ 源有效档位；脚本取址超时/为空/失败换档；URL 预检（状态码、Content-Type、长度、HTML/JSON 嗅探）；同档仅网络/5xx 重试一次，超时/4xx 直接换档；多启用源按用户顺序自动换源；`RATE_LIMITED` 标记后继续换档/换源；逐档 AttemptRecord。
+- **回退下载引擎**：可选档位取当前启用音源有效档位的**并集**（按偏好顺序排序）；逐源逐档尝试（偏好顺序 ∩ 该源有效档位）；脚本取址超时/为空/失败换档；URL 预检（状态码、Content-Type、长度、HTML/JSON 嗅探）；同档仅网络/5xx 重试一次，超时/4xx 直接换档；多启用源按用户顺序自动换源；`RATE_LIMITED` 标记后继续换档/换源；逐档 AttemptRecord。
 - **文件级校验**：MP3 MPEG 帧头码率/时长；FLAC fLaC + STREAMINFO 采样率/位深/采样数；声明与格式不一致时三策略：回退下一档 / 保留并告警 / 终止下载；与 `Song.durationMs` 交叉校验。
 - **事务性标签与独立核验**：
   - MP3：单 TPE1 帧（多艺术家用分隔符连接，默认 `/`）、TPE2、TITLE、ALBUM、USLT、自写字节 APIC（FrontCover=3，ID3v2.3 普通帧长 / v2.4 syncsafe）。
   - FLAC：重复 `ARTIST` 字段（每位艺术家一条）、`ALBUMARTIST`、`TITLE`、`ALBUM`、`LYRICS`、`METADATA_BLOCK_PICTURE`（base64，type=3）。
   - 核验 L1 jaudiotagger 回读、L2 纯 Kotlin 解析器、L3 外部 `metaflac/ffprobe`（不可用时显式 skipped，不冒充通过）、L4 音频负载区间 SHA-256 与 STREAMINFO 摘要前后一致。
   - 失败保留原始文件，UI 支持重试标签或降级为仅基础标签（仍需核验通过）。
-- **任务队列与历史**：并发 1–4；`download-history.json` 轻量历史（不做断点续传，中断任务重启标记为 CANCELLED 可重新下载）；元数据提示与音频下载失败分开呈现。
+- **任务队列与历史**：并发 1–4（调度器严格按并发上限发放）；歌单详情支持「一键下载歌单」，将已加载歌曲按歌单顺序一次全部加入队列；`download-history.json` 轻量历史（不做断点续传，中断任务重启标记为 CANCELLED 可重新下载）；元数据提示与音频下载失败分开呈现。
 - **Schema 驱动设置**：类型 TOGGLE/SLIDER/SELECT/TEXT/DURATION/ORDERED_LIST；桌面 JSON、Android DataStore Preferences；新增一条 `SettingSchema` 即自动出现在设置页并校验，无需改 UI；动态音源 Schema（启停/限流/档位子集/源顺序）。
 - **Android SAF**：通过系统目录选择器授权并持久化 tree URI；最终文件导出到所选系统目录（未授权时使用应用外部目录 `.../files/Music/LXMusicM3`）。
 

@@ -60,6 +60,9 @@ import app.lxmusic.settings.SettingKeys
 import app.lxmusic.settings.SettingsRepository
 import kotlinx.coroutines.launch
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.booleanOrNull
+import kotlinx.serialization.json.contentOrNull
 
 @Composable
 fun ScriptsScreen(
@@ -148,6 +151,7 @@ fun ScriptsScreen(
                         onReload = { scope.launch { manager.reload(card.id) } },
                         onDelete = { deleteTarget = card },
                         onTest = { source -> testTarget = TestTarget(card.id, card.metadata.name, source) },
+                        onSettingError = { banner = it },
                     )
                 }
             }
@@ -253,6 +257,7 @@ private fun ScriptCard(
     onReload: () -> Unit,
     onDelete: () -> Unit,
     onTest: (SourceCardState) -> Unit,
+    onSettingError: (String) -> Unit,
 ) {
     ElevatedCard(
         modifier = Modifier.fillMaxWidth(),
@@ -322,7 +327,13 @@ private fun ScriptCard(
                     Text("脚本未声明任何音源", color = MaterialTheme.colorScheme.error)
                 } else {
                     card.sources.forEach { source ->
-                        SourceRow(source = source, settings = settings, settingsValues = settingsValues, onTest = { onTest(source) })
+                        SourceRow(
+                            source = source,
+                            settings = settings,
+                            settingsValues = settingsValues,
+                            onTest = { onTest(source) },
+                            onSettingError = onSettingError,
+                        )
                     }
                 }
             }
@@ -359,13 +370,19 @@ private fun SourceRow(
     settings: SettingsRepository,
     settingsValues: Map<String, kotlinx.serialization.json.JsonElement>,
     onTest: () -> Unit,
+    onSettingError: (String) -> Unit,
 ) {
     val scope = rememberCoroutineScope()
-    val enabled = settings.bool(SettingKeys.sourceEnabled(source.key), true)
-    val effective = source.supportedQualities.filter { q -> settings.bool(SettingKeys.sourceQuality(source.key, q), true) }
-    val maxCalls = settings.int(SettingKeys.sourceMaxCalls(source.key), SettingKeys.DEFAULT_LIMIT_MAX_CALLS)
-    val periodMs = settings.long(SettingKeys.sourcePeriodMs(source.key), SettingKeys.DEFAULT_LIMIT_PERIOD_MS)
-    val burst = settings.int(SettingKeys.sourceBurst(source.key), SettingKeys.DEFAULT_LIMIT_BURST)
+    // 直接从收集到的设置值计算（随 settingsState 重组），避免读非响应式的 repository 快照导致开关不刷新
+    fun boolValue(key: String, default: Boolean): Boolean =
+        (settingsValues[key] as? JsonPrimitive)?.booleanOrNull ?: default
+    fun longValue(key: String, default: Long): Long =
+        (settingsValues[key] as? JsonPrimitive)?.contentOrNull?.toLongOrNull() ?: default
+    val enabled = boolValue(SettingKeys.sourceEnabled(source.key), true)
+    val effective = source.supportedQualities.filter { q -> boolValue(SettingKeys.sourceQuality(source.key, q), true) }
+    val maxCalls = longValue(SettingKeys.sourceMaxCalls(source.key), SettingKeys.DEFAULT_LIMIT_MAX_CALLS.toLong()).toInt()
+    val periodMs = longValue(SettingKeys.sourcePeriodMs(source.key), SettingKeys.DEFAULT_LIMIT_PERIOD_MS)
+    val burst = longValue(SettingKeys.sourceBurst(source.key), SettingKeys.DEFAULT_LIMIT_BURST.toLong()).toInt()
     Surface(
         color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f),
         shape = MaterialTheme.shapes.medium,
@@ -385,7 +402,12 @@ private fun SourceRow(
                 Spacer(Modifier.width(4.dp))
                 Switch(
                     checked = enabled,
-                    onCheckedChange = { checked -> scope.launch { settings.setBool(SettingKeys.sourceEnabled(source.key), checked) } },
+                    onCheckedChange = { checked ->
+                        scope.launch {
+                            settings.setBool(SettingKeys.sourceEnabled(source.key), checked)
+                                .onFailure { onSettingError("切换音源启用状态失败：${LogRedactor.safeMessage(it.message)}") }
+                        }
+                    },
                 )
                 if (source.supportedQualities.isNotEmpty()) {
                     TextButton(

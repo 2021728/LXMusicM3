@@ -65,15 +65,15 @@ object SourceCatalog {
         ).map { it.value }
     }
 
-    /** 所有启用音源有效档位的交集，并按用户偏好顺序排序（UI 只展示这些档位）。 */
+    /** 所有启用音源有效档位的并集，并按用户偏好顺序排序（UI 只展示这些档位）。 */
     fun availableQualities(scripts: ScriptsUiState, settings: SettingsRepository?): List<LxQuality> {
         val enabled = enabledSources(scripts.scripts, settings)
         if (enabled.isEmpty()) return emptyList()
-        val intersection = enabled.map { it.effectiveQualities }.reduce { acc, set -> acc.intersect(set) }
+        val union = enabled.flatMap { it.effectiveQualities }.toSet()
         val order = settings?.stringList(SettingKeys.PREFERRED_ORDER).orEmpty()
             .mapNotNull { LxQuality.fromLxKey(it) }
             .ifEmpty { LxQuality.entries.reversed() }
-        return order.filter { it in intersection }.distinct()
+        return order.filter { it in union }.distinct()
     }
 
     fun rateLimitConfigs(scripts: List<ScriptCardState>, settings: SettingsRepository?): List<SourceLimitConfig> {

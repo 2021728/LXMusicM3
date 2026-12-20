@@ -280,4 +280,33 @@ class DownloadControllerTest {
             ctrl.close()
         }
     }
+
+    @Test
+    fun enqueueManyAddsAllSongsOnceAndRunsInPlaylistOrder() = runBlocking {
+        val root = tempRoot()
+        val repo = settings { assertTrue(setLong(SettingKeys.CONCURRENCY, 1).isSuccess) }
+        val seen = java.util.Collections.synchronizedList(mutableListOf<String>())
+        val ctrl = controller(
+            root,
+            MusicUrlResolver { _, _, _, info, _ ->
+                val uid = ((info as kotlinx.serialization.json.JsonObject)["songmid"] as kotlinx.serialization.json.JsonPrimitive).content
+                if (!seen.contains(uid)) seen.add(uid)
+                Result.failure(RuntimeException("no url for test"))
+            },
+            repo,
+        )
+        val songs = listOf(song("u1", "第一首"), song("u2", "第二首"), song("u3", "第三首"))
+        val ids = ctrl.enqueueMany(
+            songs,
+            preferredOrder = listOf(LxQuality.Q320),
+            sourceChoices = listOf(SourceChoice("s1", "wy", "网易云", setOf(LxQuality.Q320))),
+        )
+        assertEquals(3, ids.size)
+        // tasks 列表头部最新：批量入队按传入顺序执行，因此列表里是倒序
+        assertEquals(setOf("u1", "u2", "u3"), ctrl.state.value.tasks.map { it.songUid }.toSet())
+        assertEquals(listOf("u3", "u2", "u1"), ctrl.state.value.tasks.map { it.songUid })
+        for (id in ids) awaitTask(ctrl, id) { it.status.isTerminal }
+        assertEquals(listOf("u1", "u2", "u3"), seen.toList())
+        ctrl.close()
+    }
 }

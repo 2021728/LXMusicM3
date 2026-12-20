@@ -24,7 +24,6 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
-import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
@@ -40,6 +39,8 @@ import app.lxmusic.ui.NeteaseScreen
 import app.lxmusic.ui.ScriptsScreen
 import app.lxmusic.ui.SettingsScreen
 import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
 
 private enum class Destination(val label: String, val glyph: String) {
     Downloads("下载", "↓"),
@@ -69,11 +70,12 @@ fun App() {
         LaunchedEffect(downloads) {
             runCatching { downloads.initialize() }
         }
-        // 脚本声明变化 → 重建动态音源 Schema（启停/限流/档位开关/顺序）；任何设置值变化 → 限流配置即时生效
+        // 脚本声明变化 → 重建动态音源 Schema（启停/限流/档位开关/顺序）；任何设置值变化 → 限流配置即时生效。
+        // 注意：StateFlow 不是 Compose Snapshot 状态，不能用 snapshotFlow；使用 combine 并过滤只含 schemas 的重复发射，避免自触发循环。
         LaunchedEffect(manager, settings) {
-            snapshotFlow {
-                Triple(manager.state.value.scripts, settings.state.value.values, settings.state.value.loaded)
-            }.collectLatest { (scripts, _, loaded) ->
+            combine(manager.state, settings.state) { scriptsUi, settingsUi ->
+                Triple(scriptsUi.scripts, settingsUi.values, settingsUi.loaded)
+            }.distinctUntilChanged().collectLatest { (scripts, _, loaded) ->
                 settings.setDynamicSchemas(SettingsSchemaBuilder.sourceSchemas(SourceCatalog.declInfos(scripts)))
                 if (loaded) {
                     manager.rateLimits.updateConfigs(SourceCatalog.rateLimitConfigs(scripts, settings))

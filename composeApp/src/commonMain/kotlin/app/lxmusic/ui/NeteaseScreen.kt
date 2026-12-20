@@ -59,6 +59,7 @@ import app.lxmusic.data.download.SourceCatalog
 import app.lxmusic.data.netease.AuthStatus
 import app.lxmusic.data.script.ScriptManager
 import app.lxmusic.domain.LxQuality
+import app.lxmusic.settings.SettingKeys
 import app.lxmusic.settings.SettingsRepository
 import app.lxmusic.data.netease.LyricResult
 import app.lxmusic.data.netease.NeteaseController
@@ -68,6 +69,8 @@ import app.lxmusic.data.netease.QrLoginUiState
 import app.lxmusic.data.netease.QrMatrix
 import app.lxmusic.domain.Song
 import kotlinx.coroutines.launch
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.contentOrNull
 
 private enum class NeteaseTab(val label: String) {
@@ -95,10 +98,18 @@ fun NeteaseScreen(
     var searchInput by remember { mutableStateOf("") }
     var lyricTarget by remember { mutableStateOf<Song?>(null) }
     var downloadTarget by remember { mutableStateOf<Song?>(null) }
+    var batchPlaylist by remember { mutableStateOf<PlaylistDetail?>(null) }
     var queuedNotice by remember { mutableStateOf<String?>(null) }
     // 重新计算时机：脚本加载/改变、设置中的启停/档位/顺序/偏好顺序变化
     val availableQualities = SourceCatalog.availableQualities(scriptsState, settings)
     val enabledSources = SourceCatalog.enabledSources(scriptsState.scripts, settings)
+    val preferredOrder = remember(settingsState.values) {
+        (settingsState.values[SettingKeys.PREFERRED_ORDER] as? JsonArray)
+            ?.mapNotNull { el -> (el as? JsonPrimitive)?.takeIf { it.isString }?.content?.let(LxQuality::fromLxKey) }
+            ?.distinct()
+            .orEmpty()
+            .ifEmpty { listOf(LxQuality.FLAC24, LxQuality.FLAC, LxQuality.Q320, LxQuality.Q128) }
+    }
 
     LaunchedEffect(showQr) {
         if (showQr) controller.startQrLogin()
@@ -159,6 +170,7 @@ fun NeteaseScreen(
                 onBack = { controller.clearSelectedPlaylist() },
                 onLyric = { lyricTarget = it },
                 onDownload = { downloadTarget = it },
+                onDownloadAll = { batchPlaylist = selected },
             )
         } else {
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -237,17 +249,32 @@ fun NeteaseScreen(
         DownloadDialog(
             song = song,
             availableQualities = availableQualities,
-            preferredOrder = settingsState.values[app.lxmusic.settings.SettingKeys.PREFERRED_ORDER]?.let {
-                (it as? kotlinx.serialization.json.JsonArray)?.mapNotNull { el -> (el as? kotlinx.serialization.json.JsonPrimitive)?.contentOrNull?.let(LxQuality::fromLxKey) }
-                    .orEmpty()
-            } ?: settings.stringList(app.lxmusic.settings.SettingKeys.PREFERRED_ORDER)
-                .mapNotNull { LxQuality.fromLxKey(it) },
+            preferredOrder = preferredOrder,
             enabledSourceCount = enabledSources.size,
             onDismiss = { downloadTarget = null },
             onEnqueue = { order ->
                 downloads.enqueue(song = song, preferredOrder = order, sourceChoices = enabledSources)
                 queuedNotice = "已加入下载队列：${song.title}（到「下载」页查看进度）"
                 downloadTarget = null
+            },
+        )
+    }
+
+    batchPlaylist?.let { playlist ->
+        BatchDownloadDialog(
+            playlist = playlist,
+            availableQualities = availableQualities,
+            preferredOrder = preferredOrder,
+            enabledSourceCount = enabledSources.size,
+            onDismiss = { batchPlaylist = null },
+            onEnqueue = { order ->
+                val ids = downloads.enqueueMany(
+                    songs = playlist.tracks,
+                    preferredOrder = order,
+                    sourceChoices = enabledSources,
+                )
+                queuedNotice = "已加入 ${ids.size} 首歌曲到下载队列（到「下载」页查看进度）"
+                batchPlaylist = null
             },
         )
     }
@@ -276,7 +303,7 @@ private fun DownloadDialog(
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text(
-                    "可选档位是当前启用音源（$enabledSourceCount 个）有效档位的交集；音频地址只由脚本返回，下载请求不带网易云 Cookie。",
+                    "可选档位是当前启用音源（$enabledSourceCount 个）有效档位的并集；音频地址只由脚本返回，下载请求不带网易云 Cookie。",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
@@ -319,6 +346,88 @@ private fun DownloadDialog(
                     onEnqueue(order)
                 },
             ) { Text("加入下载队列") }
+        },
+        dismissButton = { TextButton(onClick = onDismiss) { Text("取消") } },
+    )
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun BatchDownloadDialog(
+    playlist: PlaylistDetail,
+    availableQualities: List<LxQuality>,
+    preferredOrder: List<LxQuality>,
+    enabledSourceCount: Int,
+    onDismiss: () -> Unit,
+    onEnqueue: (List<LxQuality>) -> Unit,
+) {
+    val options = availableQualities
+    var selected by remember(playlist.id, options) { mutableStateOf(options.firstOrNull()) }
+    val count = playlist.tracks.size
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = {
+            Column {
+                Text("一键下载歌单", style = MaterialTheme.typography.titleMedium)
+                Text(
+                    playlist.name,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+        },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(
+                    if (count > 0) "将把该歌单已加载的 $count 首歌曲全部加入下载队列。" else "该歌单没有可下载的歌曲。",
+                    style = MaterialTheme.typography.bodyMedium,
+                )
+                Text(
+                    "可选档位是当前启用音源（$enabledSourceCount 个）有效档位的并集；音频地址只由脚本返回，下载请求不带网易云 Cookie。",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                if (options.isEmpty()) {
+                    Text(
+                        "当前没有可用档位：请先在「音源」导入并启用脚本，或在「设置 → 音源」中开启至少一个档位。",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.error,
+                    )
+                } else {
+                    Text("选择首选档位（失败时按偏好顺序向下回退）", style = MaterialTheme.typography.labelLarge)
+                    FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        options.forEach { q ->
+                            FilterChip(
+                                selected = selected == q,
+                                onClick = { selected = q },
+                                label = { Text(q.lxKey) },
+                            )
+                        }
+                    }
+                    val orderPreview = selected?.let { sel ->
+                        val idx = preferredOrder.indexOf(sel)
+                        val chain = if (idx >= 0) preferredOrder.drop(idx).filter { it in options } else listOf(sel) + options.filter { it != sel }
+                        chain.joinToString(" → ") { it.lxKey }
+                    }.orEmpty()
+                    if (orderPreview.isNotBlank()) {
+                        Text("回退顺序：$orderPreview", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            Button(
+                enabled = selected != null && count > 0,
+                onClick = {
+                    val sel = selected ?: return@Button
+                    val idx = preferredOrder.indexOf(sel)
+                    val order = if (idx >= 0) preferredOrder.drop(idx).filter { it in options }.ifEmpty { listOf(sel) }
+                    else listOf(sel) + options.filter { it != sel }
+                    onEnqueue(order)
+                },
+            ) { Text(if (count > 0) "全部加入下载队列（$count 首）" else "全部加入下载队列") }
         },
         dismissButton = { TextButton(onClick = onDismiss) { Text("取消") } },
     )
@@ -583,6 +692,7 @@ private fun PlaylistDetailContent(
     onBack: () -> Unit,
     onLyric: (Song) -> Unit,
     onDownload: (Song) -> Unit,
+    onDownloadAll: () -> Unit,
 ) {
     Column(modifier = modifier) {
         Row(verticalAlignment = Alignment.CenterVertically) {
@@ -611,6 +721,21 @@ private fun PlaylistDetailContent(
             )
         }
         Spacer(Modifier.height(6.dp))
+        if (playlist.tracks.isNotEmpty()) {
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Button(
+                    onClick = onDownloadAll,
+                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
+                ) { Text("一键下载歌单（${playlist.tracks.size} 首）") }
+                Text(
+                    "全部加入下载队列，可在「下载」页查看进度",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.weight(1f),
+                )
+            }
+            Spacer(Modifier.height(8.dp))
+        }
         if (playlist.tracks.isEmpty()) {
             HintCard("该歌单没有可显示的歌曲（可能需要登录或歌单为空）。")
         } else {
