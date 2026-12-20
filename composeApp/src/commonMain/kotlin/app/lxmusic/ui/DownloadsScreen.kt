@@ -56,7 +56,7 @@ fun DownloadsScreen(
                 Text("下载", style = MaterialTheme.typography.headlineMedium)
                 Spacer(Modifier.height(4.dp))
                 Text(
-                    "音频地址只由音源脚本返回，下载请求不带网易云 Cookie。元数据提示与音频下载失败分开显示；标签核验失败会保留原始下载文件。",
+                    "音频地址只由音源脚本返回，下载请求不带网易云 Cookie。元数据提示与音频下载失败分开显示；标签核验失败会保留原始下载文件；下载完成/失败后立即清理临时目录，网络中断保留断点可续传。",
                     style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
@@ -243,6 +243,18 @@ private fun TaskCard(
                 }
             }
 
+            task.resumeState?.let { _ ->
+                if (task.status != DownloadStatus.SUCCESS && task.status != DownloadStatus.FALLBACK_USED &&
+                    task.status != DownloadStatus.TAG_VERIFY_FAILED
+                ) {
+                    Text(
+                        "已保留断点数据（.part），点击「继续下载」将通过 HTTP Range 从已下载位置续传。",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.secondary,
+                    )
+                }
+            }
+
             task.retainedTempPath?.let { temp ->
                 if (task.status == DownloadStatus.TAG_VERIFY_FAILED) {
                     SelectionContainer {
@@ -271,7 +283,9 @@ private fun TaskCard(
                     FilledTonalButton(onClick = onBasicTag) { Text("降级基础标签") }
                     Button(onClick = onRetryTag) { Text("重试标签") }
                 } else if (task.status.isTerminal && task.status != DownloadStatus.SUCCESS && task.status != DownloadStatus.FALLBACK_USED && !task.historyOnly) {
-                    FilledTonalButton(onClick = onRetry) { Text("重新下载") }
+                    FilledTonalButton(onClick = onRetry) {
+                        Text(if (task.resumeState != null) "继续下载（断点续传）" else "重新下载")
+                    }
                 }
             }
         }

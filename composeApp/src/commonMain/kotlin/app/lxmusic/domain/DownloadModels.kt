@@ -39,9 +39,28 @@ data class DownloadResult(
     val metadataWarning: String? = null,
     val attempts: List<AttemptRecord> = emptyList(),
     val verifyReport: String? = null,
+    /** 网络中断/取消后保留断点数据，可「继续下载」通过 HTTP Range 续传。 */
+    val resumable: Boolean = false,
 ) {
     val filePath: String? get() = file
 }
+
+/** 断点续传持久化的来源档位（LxQuality 以 lxKey 字符串保存）。 */
+@Serializable
+data class ResumeSource(
+    val scriptId: String,
+    val sourceKey: String,
+    val name: String,
+    val qualities: List<String>,
+)
+
+/** 任务中断时保存的续传上下文：重新取址后对残留 .part 发起 HTTP Range 续传。 */
+@Serializable
+data class ResumeState(
+    val song: Song,
+    val preferredOrder: List<String>,
+    val sources: List<ResumeSource>,
+)
 
 /** 一个可参与下载的音源实例（来源于某个脚本中声明的 key，带当前有效档位）。 */
 data class SourceChoice(

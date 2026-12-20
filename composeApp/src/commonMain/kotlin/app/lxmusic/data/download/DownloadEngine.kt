@@ -133,6 +133,8 @@ class DownloadEngine(
         var effectiveWarning: String? = null
         var sawRateLimited = false
         var executedAnyChain = false
+        /** 网络/超时中断后仍留在磁碟上的断点文件；任务终态为 ALL_EXHAUSTED 时据此标记可续传。 */
+        var resumablePartialPath: Path? = null
 
         for ((sourceIndex, source) in sources.withIndex()) {
             val chain = config.preferredOrder.filter { it in source.effectiveQualities }.distinct()
@@ -202,16 +204,28 @@ class DownloadEngine(
                     ),
                 )
 
-                // ---------------- 2) 预检 + 流式下载（同档网络/5xx 重试一次；超时/4xx 直接换档）
-                val tempFile = config.tempDir / newTempName(song.uid, quality)
+                // ---------------- 2) 预检 + 流式下载（支持断点续传；同档网络/5xx 重试一次；超时/4xx 直接换档）
+                val tempFile = config.tempDir / tempFileName(song.uid, quality)
                 var retry = 0
                 var downloaded = false
                 while (true) {
                     var transfer: AudioTransfer? = null
                     try {
-                        onProgress(DownloadProgress(DownloadStage.DOWNLOAD, quality, source.sourceKey, message = "正在连接音频地址…"))
-                        transfer = fetcher.open(url, config.resolveTimeoutMs)
+                        val existingBytes = runCatching {
+                            if (fileSystem.exists(tempFile)) fileSystem.metadata(tempFile).size ?: 0L else 0L
+                        }.getOrDefault(0L)
+                        onProgress(
+                            DownloadProgress(
+                                DownloadStage.DOWNLOAD,
+                                quality,
+                                source.sourceKey,
+                                bytesWritten = existingBytes,
+                                message = if (existingBytes > 0) "检测到断点，正在续传（已有 $existingBytes 字节）…" else "正在连接音频地址…",
+                            ),
+                        )
+                        transfer = fetcher.open(url, config.resolveTimeoutMs, rangeStart = existingBytes)
                         val total = transfer.contentLength
+                        val resumedFrom = transfer.resumedFrom
                         val written = transfer.saveTo(tempFile) { bytes, totalBytes ->
                             onProgress(DownloadProgress(DownloadStage.DOWNLOAD, quality, source.sourceKey, bytes, totalBytes ?: total))
                         }
@@ -223,7 +237,7 @@ class DownloadEngine(
                                 quality = quality.lxKey,
                                 stage = "DOWNLOAD",
                                 ok = true,
-                                reason = "已下载 $written 字节",
+                                reason = if (resumedFrom > 0) "断点续传：复用 $resumedFrom 字节，共 $written 字节" else "已下载 $written 字节",
                                 httpStatus = transfer.statusCode,
                                 contentType = transfer.contentType,
                                 host = transfer.host,
@@ -231,10 +245,20 @@ class DownloadEngine(
                         )
                         break
                     } catch (e: CancellationException) {
-                        runCatching { fileSystem.delete(tempFile, mustExist = false) }
+                        // 取消时保留已写入的断点文件，重启/重试后可通过 Range 继续
                         throw e
                     } catch (e: AudioFetchException) {
-                        runCatching { fileSystem.delete(tempFile, mustExist = false) }
+                        val hasPartial = runCatching {
+                            fileSystem.exists(tempFile) && (fileSystem.metadata(tempFile).size ?: 0L) > 0
+                        }.getOrDefault(false)
+                        val retryable = e.kind == FetchErrorKind.NETWORK ||
+                            (e.kind == FetchErrorKind.HTTP && (e.httpStatus ?: 0) >= 500)
+                        val resumableKind = e.kind == FetchErrorKind.NETWORK || e.kind == FetchErrorKind.TIMEOUT || retryable
+                        if (resumableKind && hasPartial) {
+                            resumablePartialPath = tempFile
+                        } else if (!resumableKind) {
+                            runCatching { fileSystem.delete(tempFile, mustExist = false) }
+                        }
                         attempts.add(
                             AttemptRecord(
                                 sourceKey = source.sourceKey,
@@ -248,11 +272,9 @@ class DownloadEngine(
                                 host = e.host,
                             ),
                         )
-                        val retryable = e.kind == FetchErrorKind.NETWORK ||
-                            (e.kind == FetchErrorKind.HTTP && (e.httpStatus ?: 0) >= 500)
                         if (retryable && retry < config.retryCount) {
                             retry++
-                            log("[download] retry ${source.sourceKey}/${quality.lxKey} ($retry/${config.retryCount}) after ${e.kind}")
+                            log("[download] retry ${source.sourceKey}/${quality.lxKey} ($retry/${config.retryCount}) after ${e.kind}${if (hasPartial) " (resume)" else ""}")
                             continue
                         }
                         break
@@ -459,14 +481,17 @@ class DownloadEngine(
             }
         }
 
+        val resumable = resumablePartialPath?.let { runCatching { fileSystem.exists(it) }.getOrDefault(false) } == true
         return DownloadResult(
             status = DownloadStatus.ALL_EXHAUSTED,
             warning = buildString {
                 append(if (executedAnyChain) "所有启用音源的候选档位均已尝试失败" else "启用音源没有可用的档位")
                 if (sawRateLimited) append("（部分请求被限流 RATE_LIMITED）")
+                if (resumable) append("（已保留断点，可继续下载续传）")
             },
             metadataWarning = metadataWarning,
             attempts = attempts,
+            resumable = resumable,
         )
     }
 
@@ -494,9 +519,9 @@ class DownloadEngine(
         if (!keep) runCatching { fileSystem.delete(path, mustExist = false) }
     }
 
-    private fun newTempName(uid: String, quality: LxQuality): String {
-        val safeUid = uid.filter { it.isLetterOrDigit() }.take(24).ifEmpty { "song" }
-        val suffix = kotlin.random.Random.nextInt(100_000, 999_999)
-        return "dl-$safeUid-${quality.lxKey}-$suffix.part"
+    /** 同一任务内按 uid+档位固定命名，重试/重启后可用同一 .part 发起 Range 断点续传。 */
+    private fun tempFileName(uid: String, quality: LxQuality): String {
+        val safeUid = uid.filter { it.isLetterOrDigit() }.take(32).ifEmpty { "song" }
+        return "dl-$safeUid-${quality.lxKey}.part"
     }
 }

@@ -1,5 +1,6 @@
 package app.lxmusic.domain
 
+import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.JsonElement
 import kotlin.time.Duration
 import kotlin.time.Duration.Companion.seconds
@@ -84,6 +85,7 @@ data class LxSource(
         get() = supportedQualities.intersect(userOverrideQualities ?: supportedQualities)
 }
 
+@Serializable
 data class Song(
     val uid: String,
     val title: String,

@@ -11,6 +11,8 @@ import app.lxmusic.domain.DownloadResult
 import app.lxmusic.domain.DownloadStage
 import app.lxmusic.domain.DownloadStatus
 import app.lxmusic.domain.LxQuality
+import app.lxmusic.domain.ResumeSource
+import app.lxmusic.domain.ResumeState
 import app.lxmusic.domain.Song
 import app.lxmusic.domain.SourceChoice
 import app.lxmusic.domain.TagMismatchPolicy
@@ -58,6 +60,8 @@ data class DownloadTaskState(
     val createdAt: Long = 0L,
     val updatedAt: Long = 0L,
     val historyOnly: Boolean = false,
+    /** 断点续传上下文：任务下载中/中断/可续传失败时保存，成功后清空。 */
+    val resumeState: ResumeState? = null,
 )
 
 @Serializable
@@ -72,7 +76,34 @@ private data class TaskRuntime(
     val song: Song,
     val sources: List<SourceChoice>,
     val preferredOrder: List<LxQuality>,
-)
+) {
+    fun toResumeState(): ResumeState = ResumeState(
+        song = song,
+        preferredOrder = preferredOrder.map { it.lxKey },
+        sources = sources.map { s ->
+            ResumeSource(
+                scriptId = s.scriptId,
+                sourceKey = s.sourceKey,
+                name = s.name,
+                qualities = s.effectiveQualities.map { it.lxKey },
+            )
+        },
+    )
+}
+
+private fun ResumeState.toRuntime(): TaskRuntime? {
+    val order = preferredOrder.mapNotNull { LxQuality.fromLxKey(it) }.distinct()
+    val choices = sources.map { s ->
+        SourceChoice(
+            scriptId = s.scriptId,
+            sourceKey = s.sourceKey,
+            name = s.name,
+            effectiveQualities = s.qualities.mapNotNull { LxQuality.fromLxKey(it) }.toSet(),
+        )
+    }.filter { it.effectiveQualities.isNotEmpty() }
+    if (order.isEmpty() || choices.isEmpty()) return null
+    return TaskRuntime(song, choices, order)
+}
 
 /**
  * 下载任务控制器：排队/并发、进度、结果与轻量历史持久化（不做断点续传）。
@@ -115,31 +146,100 @@ class DownloadController(
     }
 
     suspend fun initialize() {
-        if (!settings.bool(SettingKeys.STORAGE_HISTORY_ENABLED, true)) return
-        val loaded = runCatching {
-            if (fileSystem.exists(historyFile)) {
-                val text = fileSystem.read(historyFile) { readUtf8() }
-                json.decodeFromString(SavedHistory.serializer(), text).tasks
-            } else emptyList()
-        }.getOrElse {
-            log("[download] history load failed: ${it.message?.take(120).orEmpty()}")
+        val loaded = if (!settings.bool(SettingKeys.STORAGE_HISTORY_ENABLED, true)) {
             emptyList()
+        } else {
+            runCatching {
+                if (fileSystem.exists(historyFile)) {
+                    val text = fileSystem.read(historyFile) { readUtf8() }
+                    json.decodeFromString(SavedHistory.serializer(), text).tasks
+                } else emptyList()
+            }.getOrElse {
+                log("[download] history load failed: ${it.message?.take(120).orEmpty()}")
+                emptyList()
+            }
         }
-        if (loaded.isEmpty()) return
-        val normalized = loaded.map { task ->
-            if (!task.status.isTerminal) {
-                task.copy(
-                    status = DownloadStatus.CANCELLED,
-                    stage = "已中断",
-                    warning = "上次运行在任务完成前中断（不做断点续传），可重新下载",
-                    historyOnly = true,
-                )
-            } else task.copy(historyOnly = true)
+        if (loaded.isNotEmpty()) {
+            val normalized = loaded.map { task ->
+                if (!task.status.isTerminal) {
+                    val savedResume = task.resumeState
+                    val runtime = savedResume?.toRuntime()
+                    if (savedResume != null && runtime != null) {
+                        runtimes[task.id] = runtime
+                        task.copy(
+                            status = DownloadStatus.CANCELLED,
+                            stage = "已中断",
+                            warning = "上次运行在任务完成前中断，已保留断点数据，可点击「继续下载」续传",
+                            historyOnly = false,
+                            resumeState = savedResume,
+                        )
+                    } else {
+                        task.copy(
+                            status = DownloadStatus.CANCELLED,
+                            stage = "已中断",
+                            warning = "上次运行在任务完成前中断（尚未开始下载），请重新下载",
+                            historyOnly = true,
+                            resumeState = null,
+                        )
+                    }
+                } else {
+                    val savedResume = task.resumeState
+                    val runtime = savedResume?.toRuntime()
+                    if (task.status == DownloadStatus.TAG_VERIFY_FAILED && savedResume != null && runtime != null) {
+                        // 核验失败保留的原始文件在重启后仍可重试标签
+                        runtimes[task.id] = runtime
+                        task.copy(historyOnly = false)
+                    } else {
+                        task.copy(historyOnly = true, resumeState = null)
+                    }
+                }
+            }
+            _state.update { current ->
+                val ids = current.tasks.map { it.id }.toSet()
+                current.copy(tasks = current.tasks + normalized.filter { it.id !in ids })
+            }
         }
-        _state.update { current ->
-            val ids = current.tasks.map { it.id }.toSet()
-            current.copy(tasks = current.tasks + normalized.filter { it.id !in ids })
+        sweepOrphanTemp()
+    }
+
+    private fun tempRoot(): Path =
+        settings.string(SettingKeys.STORAGE_TEMP_DIR).trim().takeIf { it.isNotEmpty() }?.toPath() ?: defaultTempDir
+
+    /** 清理不属于历史任务/断点/保留文件的遗留临时文件与目录。 */
+    private fun sweepOrphanTemp() {
+        val base = tempRoot()
+        val tasks = _state.value.tasks
+        val keepIds = tasks.filter { it.resumeState != null || it.retainedTempPath != null || !it.status.isTerminal }
+            .map { it.id }.toSet()
+        val keepPaths = tasks.mapNotNull { it.retainedTempPath }.map { runCatching { it.toPath().normalized() }.getOrNull() }.toSet()
+        runCatching {
+            if (!fileSystem.exists(base)) return@runCatching
+            fileSystem.list(base).forEach { entry ->
+                val name = entry.name
+                val ours = name.startsWith("dl-") || name.contains(".tagwork.") || name.contains(".cover.tmp") || name in keepIds
+                if (!ours) return@forEach
+                val normalized = runCatching { entry.normalized() }.getOrNull()
+                if (normalized in keepPaths) return@forEach
+                if (name in keepIds) return@forEach
+                deleteTempTree(entry, keep = null)
+            }
         }
+    }
+
+    /** 删除任务专属临时目录（可保留指定文件，如核验失败保留的原始下载文件）。 */
+    private fun cleanupTaskTemp(taskId: String, keep: Path?) {
+        val keepNorm = keep?.let { runCatching { it.normalized() }.getOrNull() }
+        deleteTempTree(tempRoot() / taskId, keepNorm)
+    }
+
+    private fun deleteTempTree(path: Path, keep: Path?) {
+        val normalized = runCatching { path.normalized() }.getOrNull()
+        if (keep != null && normalized == keep) return
+        val meta = runCatching { fileSystem.metadata(path) }.getOrNull() ?: return
+        if (meta.isDirectory) {
+            runCatching { fileSystem.list(path) }.getOrNull()?.forEach { child -> deleteTempTree(child, keep) }
+        }
+        runCatching { fileSystem.delete(path, mustExist = false) }
     }
 
     /** 创建下载任务并入队；preferredOrder 为空时使用设置中的偏好顺序。返回任务 id。 */
@@ -229,10 +329,13 @@ class DownloadController(
                     attempts = emptyList(),
                     progressBytes = 0,
                     totalBytes = null,
+                    resumeState = runtime.toResumeState(),
                     updatedAt = clock(),
                 )
             }
-            val config = buildConfig(runtime.preferredOrder)
+            // 立即落盘续传上下文：进程被杀/断电后重启仍可凭任务 id + .part 断点续传
+            persistHistory()
+            val config = buildConfig(runtime.preferredOrder, id)
             val result = engine.execute(
                 song = runtime.song,
                 sources = runtime.sources,
@@ -262,7 +365,12 @@ class DownloadController(
             finishWithResult(id, result)
         } catch (e: CancellationException) {
             updateTask(id) {
-                it.copy(status = DownloadStatus.CANCELLED, stage = "已取消", warning = "任务已取消", updatedAt = clock())
+                it.copy(
+                    status = DownloadStatus.CANCELLED,
+                    stage = "已取消",
+                    warning = "任务已取消，已保留断点数据，可点击「继续下载」续传",
+                    updatedAt = clock(),
+                )
             }
             throw e
         } catch (e: Throwable) {
@@ -272,10 +380,24 @@ class DownloadController(
                     status = DownloadStatus.AUDIO_FAILED,
                     stage = "失败",
                     warning = "下载异常：${e.message?.take(160).orEmpty()}",
+                    resumeState = null,
                     updatedAt = clock(),
                 )
             }
         } finally {
+            val latest = _state.value.tasks.firstOrNull { it.id == id }
+            if (latest != null && latest.status.isTerminal) {
+                val keepPath = latest.retainedTempPath?.toPath()
+                val keepResumeTemp = latest.resumeState != null && keepPath == null
+                val keepFailedSetting = settings.bool(SettingKeys.STORAGE_KEEP_FAILED_TEMP, false) &&
+                    keepPath == null &&
+                    (latest.status == DownloadStatus.ALL_EXHAUSTED || latest.status == DownloadStatus.AUDIO_FAILED)
+                if (!keepResumeTemp && !keepFailedSetting) {
+                    cleanupTaskTemp(id, keep = keepPath)
+                } else if (keepPath != null) {
+                    cleanupTaskTemp(id, keep = keepPath)
+                }
+            }
             persistHistory()
             signal.trySend(Unit)
         }
@@ -319,6 +441,10 @@ class DownloadController(
                 retainedTempPath = result.retainedTempPath,
                 verifyReport = result.verifyReport,
                 attempts = result.attempts,
+                // 成功/非可续传失败清空续传上下文；可续传的网络失败与核验失败保留上下文
+                resumeState = if ((result.status == DownloadStatus.ALL_EXHAUSTED && result.resumable) ||
+                    result.status == DownloadStatus.TAG_VERIFY_FAILED
+                ) t.resumeState else null,
                 totalBytes = t.totalBytes ?: t.progressBytes.takeIf { p -> p > 0 },
                 updatedAt = clock(),
             )
@@ -326,9 +452,10 @@ class DownloadController(
         log("[download] $id -> ${result.status} quality=${result.quality ?: "-"} source=${result.sourceKey ?: "-"}")
     }
 
-    private fun buildConfig(preferredOrder: List<LxQuality>): DownloadEngineConfig {
+    private fun buildConfig(preferredOrder: List<LxQuality>, taskId: String): DownloadEngineConfig {
         val output = settings.string(SettingKeys.STORAGE_OUTPUT_DIR).trim().takeIf { it.isNotEmpty() }?.toPath() ?: defaultOutputDir
-        val temp = settings.string(SettingKeys.STORAGE_TEMP_DIR).trim().takeIf { it.isNotEmpty() }?.toPath() ?: defaultTempDir
+        // 每个任务独立临时目录：完成后可整目录清理，同时保留该任务 .part 供断点续传
+        val temp = tempRoot() / taskId
         return DownloadEngineConfig(
             preferredOrder = preferredOrder,
             mismatchPolicy = runCatching { TagMismatchPolicy.valueOf(settings.string(SettingKeys.MISMATCH_POLICY, "FALLBACK_NEXT")) }
@@ -392,7 +519,7 @@ class DownloadController(
         }
         scope.launch {
             try {
-                val config = buildConfig(runtime.preferredOrder)
+                val config = buildConfig(runtime.preferredOrder, id)
                 val song = runtime.song
                 val lyrics = if (basicOnly) null else (song.lyrics ?: runCatching { lyricProvider(song.uid.toLongOrNull() ?: 0L) }.getOrNull())
                 val cover: CoverArt? = if (basicOnly) null else song.coverUrl?.let { url ->
@@ -426,6 +553,7 @@ class DownloadController(
                 when (outcome) {
                     is TaggingOutcome.Success -> {
                         runCatching { fileSystem.delete(tempPath, mustExist = false) }
+                        cleanupTaskTemp(id, keep = null)
                         var finalPath = outcome.finalFile.toString()
                         val mime = if (outcome.finalFile.name.endsWith(".flac")) "audio/flac" else "audio/mpeg"
                         val exported: String? = try {
@@ -443,28 +571,35 @@ class DownloadController(
                                 fileName = outcome.finalFile.name,
                                 retainedTempPath = null,
                                 verifyReport = outcome.report.summary(),
+                                resumeState = null,
                                 updatedAt = clock(),
                             )
                         }
                     }
-                    is TaggingOutcome.VerifyFailed -> updateTask(id) {
-                        it.copy(
-                            status = DownloadStatus.TAG_VERIFY_FAILED,
-                            stage = "核验失败",
-                            warning = "标签核验仍失败，已保留原始下载文件：${outcome.reason}",
-                            verifyReport = outcome.report.summary(),
-                            retainedTempPath = tempPath.toString(),
-                            updatedAt = clock(),
-                        )
+                    is TaggingOutcome.VerifyFailed -> {
+                        cleanupTaskTemp(id, keep = tempPath)
+                        updateTask(id) {
+                            it.copy(
+                                status = DownloadStatus.TAG_VERIFY_FAILED,
+                                stage = "核验失败",
+                                warning = "标签核验仍失败，已保留原始下载文件：${outcome.reason}",
+                                verifyReport = outcome.report.summary(),
+                                retainedTempPath = tempPath.toString(),
+                                updatedAt = clock(),
+                            )
+                        }
                     }
-                    is TaggingOutcome.WriteFailed -> updateTask(id) {
-                        it.copy(
-                            status = DownloadStatus.TAG_VERIFY_FAILED,
-                            stage = "写标签失败",
-                            warning = "写入标签失败，已保留原始下载文件：${outcome.reason}",
-                            retainedTempPath = tempPath.toString(),
-                            updatedAt = clock(),
-                        )
+                    is TaggingOutcome.WriteFailed -> {
+                        cleanupTaskTemp(id, keep = tempPath)
+                        updateTask(id) {
+                            it.copy(
+                                status = DownloadStatus.TAG_VERIFY_FAILED,
+                                stage = "写标签失败",
+                                warning = "写入标签失败，已保留原始下载文件：${outcome.reason}",
+                                retainedTempPath = tempPath.toString(),
+                                updatedAt = clock(),
+                            )
+                        }
                     }
                 }
             } catch (e: CancellationException) {
@@ -488,7 +623,7 @@ class DownloadController(
     fun clearFinished() {
         val removed = _state.value.tasks.filter { it.status.isTerminal }
         removed.forEach { task ->
-            task.retainedTempPath?.let { runCatching { fileSystem.delete(it.toPath(), mustExist = false) } }
+            cleanupTaskTemp(task.id, keep = null)
             runtimes.remove(task.id)
         }
         val removeIds = removed.map { it.id }.toSet()

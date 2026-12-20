@@ -16,20 +16,30 @@ class AudioFetchException(
 /**
  * 已通过预检的音频响应流（状态码/Content-Type/长度/文件头嗅探都合格）。
  * 实现必须保证：请求不带任何网易云 Cookie，UA 统一使用 LxHttpDefaults.USER_AGENT。
+ * 若服务器接受 Range（206），[resumedFrom] 为复用的已有字节数，[saveTo] 会追加写入；
+ * 若服务器忽略 Range 返回 200，[resumedFrom] 为 0 并从头覆盖写入。
  */
 interface AudioTransfer {
     val statusCode: Int
     val contentType: String?
+
+    /** 完整资源的总长度（续传时为 rangeStart + 剩余长度），未知为 null。 */
     val contentLength: Long?
     val host: String
+
+    /** 本次复用的已有字节数（0 表示从头下载/服务器忽略 Range）。 */
+    val resumedFrom: Long
 
     suspend fun saveTo(dest: Path, onProgress: (bytesWritten: Long, totalBytes: Long?) -> Unit): Long
     fun close()
 }
 
 interface AudioFetcher {
-    /** 建立连接并完成 URL 预检；失败抛 [AudioFetchException]。 */
-    suspend fun open(url: String, timeoutMs: Long = 60_000): AudioTransfer
+    /**
+     * 建立连接并完成 URL 预检；失败抛 [AudioFetchException]。
+     * rangeStart > 0 时会附带 `Range: bytes=rangeStart-` 请求断点续传。
+     */
+    suspend fun open(url: String, timeoutMs: Long = 60_000, rangeStart: Long = 0): AudioTransfer
 }
 
 fun interface CoverFetcher {

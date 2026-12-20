@@ -309,4 +309,72 @@ class DownloadControllerTest {
         assertEquals(listOf("u1", "u2", "u3"), seen.toList())
         ctrl.close()
     }
+
+    @Test
+    fun interruptedTaskRestoresFromHistoryAndResumesWithRangeThenCleansTemp() = runBlocking {
+        val mp3 = AudioFixtures.mp3(320, 40)
+        val split = mp3.size / 2
+        LocalHttpServer { ex ->
+            when (ex.requestURI.path) {
+                "/audio" -> {
+                    val range = ex.requestHeaders.getFirst("Range")
+                    if (range == "bytes=$split-") {
+                        ex.respondBytes(
+                            mp3.copyOfRange(split, mp3.size),
+                            status = 206,
+                            contentType = "audio/mpeg",
+                            extraHeaders = mapOf("Content-Range" to "bytes $split-${mp3.size - 1}/${mp3.size}"),
+                        )
+                    } else {
+                        ex.respondBytes(mp3, contentType = "audio/mpeg")
+                    }
+                }
+                else -> ex.respondStatus(404)
+            }
+        }.use { server ->
+            val root = tempRoot()
+            val taskId = "dl-resume-task1"
+            // 模拟应用在下载中途被杀：历史里是未终态任务 + 续传上下文，磁盘上保留一半 .part
+            val history = root / "data" / "download-history.json"
+            val historyJson = """
+                {"tasks":[{"id":"$taskId","songUid":"10001","title":"控制器测试曲","artists":["甲","乙"],"album":"测试专辑",
+                "status":"DOWNLOADING","stage":"下载中","progressBytes":$split,"totalBytes":${mp3.size},
+                "resumeState":{"song":{"uid":"10001","title":"控制器测试曲","artists":["甲","乙"],"album":"测试专辑","albumArtist":"甲",
+                "durationMs":1044,"musicInfo":{"songmid":"10001","name":"控制器测试曲"}},
+                "preferredOrder":["320k"],
+                "sources":[{"scriptId":"s1","sourceKey":"wy","name":"网易云","qualities":["320k"]}]}}]}
+            """.trimIndent()
+            fs.write(history) { writeUtf8(historyJson) }
+            val partDir = root / "tmp" / taskId
+            fs.createDirectories(partDir)
+            fs.write(partDir / "dl-10001-320k.part") { write(mp3, 0, split) }
+            // 历史文件里的路径使用默认 tmp；保留文件路径一致
+            val repo = settings()
+            val ctrl = controller(root, MusicUrlResolver { _, _, _, _, _ -> Result.success(server.url("/audio")) }, repo)
+            ctrl.initialize()
+            val restored = ctrl.state.value.tasks.firstOrNull { it.id == taskId }
+            assertNotNull(restored)
+            assertEquals(DownloadStatus.CANCELLED, restored.status)
+            assertFalse(restored.historyOnly, "interrupted task with resume state must stay resumable")
+            assertNotNull(restored.resumeState)
+            assertTrue(restored.warning!!.contains("断点"), "warning=${restored.warning}")
+
+            ctrl.retryTask(taskId)
+            val done = awaitTask(ctrl, taskId) { it.status == DownloadStatus.SUCCESS || it.status == DownloadStatus.FALLBACK_USED }
+            assertEquals(DownloadStatus.SUCCESS, done.status, "warning=${done.warning} attempts=${done.attempts}")
+            val audioReqs = server.requests.filter { it.path == "/audio" }
+            assertEquals("bytes=$split-", audioReqs.first().header("Range"))
+            assertTrue(done.attempts.any { it.stage == "DOWNLOAD" && it.ok && it.httpStatus == 206 && it.reason.contains("断点续传") }, "attempts=${done.attempts}")
+            assertNull(done.resumeState, "resume state must be cleared after success")
+            assertTrue(done.filePath != null && fs.exists(done.filePath!!.toPath()))
+            // 任务成功后立即清理任务临时目录
+            var tempClean = false
+            repeat(60) {
+                if (!fs.exists(partDir)) tempClean = true
+                if (!tempClean) delay(30)
+            }
+            assertTrue(tempClean && fs.list(root / "tmp").isEmpty(), "task temp dir must be removed after success: ${fs.list(root / "tmp")}")
+            ctrl.close()
+        }
+    }
 }

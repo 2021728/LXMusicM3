@@ -26,7 +26,7 @@ Material 3 共享 UI；音频地址只由洛雪自定义源脚本返回，网易
   - FLAC：重复 `ARTIST` 字段（每位艺术家一条）、`ALBUMARTIST`、`TITLE`、`ALBUM`、`LYRICS`、`METADATA_BLOCK_PICTURE`（base64，type=3）。
   - 核验 L1 jaudiotagger 回读、L2 纯 Kotlin 解析器、L3 外部 `metaflac/ffprobe`（不可用时显式 skipped，不冒充通过）、L4 音频负载区间 SHA-256 与 STREAMINFO 摘要前后一致。
   - 失败保留原始文件，UI 支持重试标签或降级为仅基础标签（仍需核验通过）。
-- **任务队列与历史**：并发 1–4（调度器严格按并发上限发放）；歌单详情支持「一键下载歌单」，将已加载歌曲按歌单顺序一次全部加入队列；`download-history.json` 轻量历史（不做断点续传，中断任务重启标记为 CANCELLED 可重新下载）；元数据提示与音频下载失败分开呈现。
+- **任务队列、断点续传与临时清理**：并发 1–4（调度器严格按并发上限发放）；歌单详情每首歌曲带复选框并支持「下载选中歌曲（N 首）」与「一键下载歌单」；`download-history.json` 轻量历史 + 续传上下文。网络中断/取消/进程被杀后保留 `.part` 断点，重试或重启后点击「继续下载」通过 HTTP Range（206）续传；服务器忽略 Range 返回 200 或返回 416 时自动从头覆盖下载。每个任务使用独立临时目录，下载完成或失败后立即清理（含标签副本），核验失败按红线保留原始文件；元数据提示与音频下载失败分开呈现。
 - **Schema 驱动设置**：类型 TOGGLE/SLIDER/SELECT/TEXT/DURATION/ORDERED_LIST；桌面 JSON、Android DataStore Preferences；新增一条 `SettingSchema` 即自动出现在设置页并校验，无需改 UI；动态音源 Schema（启停/限流/档位子集/源顺序）。
 - **Android SAF**：通过系统目录选择器授权并持久化 tree URI；最终文件导出到所选系统目录（未授权时使用应用外部目录 `.../files/Music/LXMusicM3`）。
 
@@ -90,7 +90,7 @@ keyPassword=***
 ## 已知限制与未验证项
 
 - 不内置音源脚本/Cookie；聚合脚本取址可能因上游风控在 60s 超时内失败或返回非目标档位（文件级校验会自动降级，全部失败返回 `ALL_EXHAUSTED`）。
-- 不做断点续传；不做后台下载服务/通知/托盘。
+- 断点续传依赖源服务器支持 HTTP Range；不支持 Range 的源会自动从头重新下载。不做后台下载服务/通知/托盘。
 - `metaflac` / `ffprobe` 仅在桌面 PATH 中存在时作为 L3 执行；不存在时报告显示"跳过"，不计为通过。
 - Windows 提供便携 zip、MSI 与 EXE 安装包（MSI/EXE 使用 WiX 3.11 构建，未在无管理员权限环境实机安装；便携 zip 已解压实测 `--selftest`、窗口与下载链路）；Android release APK 已通过 v2 签名校验并安装启动，但卸载 debug 后数据清空，完整下载流程在 debug 真机上验证；Android SAF 导出逻辑已实现但未在真机上完成目录授权写入实测。
 - AGP 9 对单模块 KMP+application 仍有弃用警告（使用 `android.builtInKotlin=false` / `android.newDsl=false` 兼容）。

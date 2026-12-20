@@ -328,9 +328,9 @@ object SettingsSchemaBuilder {
             key = SettingKeys.STORAGE_KEEP_FAILED_TEMP,
             type = SettingType.TOGGLE,
             category = SettingCategory.STORAGE,
-            title = "保留失败下载的临时文件",
-            description = "关闭后音频校验失败的临时文件会立即清理；核验失败始终保留原始下载文件。",
-            defaultValue = JsonPrimitive(true),
+            title = "保留校验失败的临时文件",
+            description = "默认关闭：下载完成或校验失败后立即清理任务临时目录（含标签副本），防止占满存储；断点续传的 .part 仅在任务可续传时保留，核验失败始终保留原始下载文件。",
+            defaultValue = JsonPrimitive(false),
         ),
         SettingSchema(
             key = SettingKeys.STORAGE_HISTORY_ENABLED,

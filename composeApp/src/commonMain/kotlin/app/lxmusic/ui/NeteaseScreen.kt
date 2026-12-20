@@ -27,6 +27,7 @@ import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ElevatedCard
 import androidx.compose.material3.FilterChip
@@ -79,6 +80,13 @@ private enum class NeteaseTab(val label: String) {
     Search("搜索"),
 }
 
+/** 批量下载请求：整张歌单或歌单中勾选的歌曲。 */
+private data class BatchRequest(
+    val dialogTitle: String,
+    val playlistName: String,
+    val songs: List<Song>,
+)
+
 @Composable
 fun NeteaseScreen(
     controller: NeteaseController,
@@ -98,7 +106,7 @@ fun NeteaseScreen(
     var searchInput by remember { mutableStateOf("") }
     var lyricTarget by remember { mutableStateOf<Song?>(null) }
     var downloadTarget by remember { mutableStateOf<Song?>(null) }
-    var batchPlaylist by remember { mutableStateOf<PlaylistDetail?>(null) }
+    var batchRequest by remember { mutableStateOf<BatchRequest?>(null) }
     var queuedNotice by remember { mutableStateOf<String?>(null) }
     // 重新计算时机：脚本加载/改变、设置中的启停/档位/顺序/偏好顺序变化
     val availableQualities = SourceCatalog.availableQualities(scriptsState, settings)
@@ -170,7 +178,12 @@ fun NeteaseScreen(
                 onBack = { controller.clearSelectedPlaylist() },
                 onLyric = { lyricTarget = it },
                 onDownload = { downloadTarget = it },
-                onDownloadAll = { batchPlaylist = selected },
+                onDownloadAll = {
+                    batchRequest = BatchRequest("一键下载歌单", selected.name, selected.tracks)
+                },
+                onDownloadSelected = { songs ->
+                    batchRequest = BatchRequest("下载选中歌曲", selected.name, songs)
+                },
             )
         } else {
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -260,21 +273,23 @@ fun NeteaseScreen(
         )
     }
 
-    batchPlaylist?.let { playlist ->
+    batchRequest?.let { request ->
         BatchDownloadDialog(
-            playlist = playlist,
+            dialogTitle = request.dialogTitle,
+            playlistName = request.playlistName,
+            songs = request.songs,
             availableQualities = availableQualities,
             preferredOrder = preferredOrder,
             enabledSourceCount = enabledSources.size,
-            onDismiss = { batchPlaylist = null },
+            onDismiss = { batchRequest = null },
             onEnqueue = { order ->
                 val ids = downloads.enqueueMany(
-                    songs = playlist.tracks,
+                    songs = request.songs,
                     preferredOrder = order,
                     sourceChoices = enabledSources,
                 )
                 queuedNotice = "已加入 ${ids.size} 首歌曲到下载队列（到「下载」页查看进度）"
-                batchPlaylist = null
+                batchRequest = null
             },
         )
     }
@@ -354,7 +369,9 @@ private fun DownloadDialog(
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun BatchDownloadDialog(
-    playlist: PlaylistDetail,
+    dialogTitle: String,
+    playlistName: String,
+    songs: List<Song>,
     availableQualities: List<LxQuality>,
     preferredOrder: List<LxQuality>,
     enabledSourceCount: Int,
@@ -362,15 +379,15 @@ private fun BatchDownloadDialog(
     onEnqueue: (List<LxQuality>) -> Unit,
 ) {
     val options = availableQualities
-    var selected by remember(playlist.id, options) { mutableStateOf(options.firstOrNull()) }
-    val count = playlist.tracks.size
+    var selected by remember(dialogTitle, playlistName, songs.size, options) { mutableStateOf(options.firstOrNull()) }
+    val count = songs.size
     AlertDialog(
         onDismissRequest = onDismiss,
         title = {
             Column {
-                Text("一键下载歌单", style = MaterialTheme.typography.titleMedium)
+                Text(dialogTitle, style = MaterialTheme.typography.titleMedium)
                 Text(
-                    playlist.name,
+                    playlistName,
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     maxLines = 2,
@@ -381,7 +398,7 @@ private fun BatchDownloadDialog(
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text(
-                    if (count > 0) "将把该歌单已加载的 $count 首歌曲全部加入下载队列。" else "该歌单没有可下载的歌曲。",
+                    if (count > 0) "将把所选 $count 首歌曲全部加入下载队列。" else "没有可下载的歌曲。",
                     style = MaterialTheme.typography.bodyMedium,
                 )
                 Text(
@@ -427,7 +444,7 @@ private fun BatchDownloadDialog(
                     else listOf(sel) + options.filter { it != sel }
                     onEnqueue(order)
                 },
-            ) { Text(if (count > 0) "全部加入下载队列（$count 首）" else "全部加入下载队列") }
+            ) { Text(if (count > 0) "加入下载队列（$count 首）" else "加入下载队列") }
         },
         dismissButton = { TextButton(onClick = onDismiss) { Text("取消") } },
     )
@@ -685,6 +702,7 @@ private fun SearchContent(
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun PlaylistDetailContent(
     playlist: PlaylistDetail,
@@ -693,7 +711,11 @@ private fun PlaylistDetailContent(
     onLyric: (Song) -> Unit,
     onDownload: (Song) -> Unit,
     onDownloadAll: () -> Unit,
+    onDownloadSelected: (List<Song>) -> Unit,
 ) {
+    // 勾选状态：歌单变化/重新打开时重置；索引定位可兼容歌单内重复歌曲
+    var selectedIndices by remember(playlist.id, playlist.tracks.size) { mutableStateOf(setOf<Int>()) }
+    val allSelected = playlist.tracks.isNotEmpty() && selectedIndices.size == playlist.tracks.size
     Column(modifier = modifier) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             TextButton(onClick = onBack) { Text("← 返回") }
@@ -722,18 +744,31 @@ private fun PlaylistDetailContent(
         }
         Spacer(Modifier.height(6.dp))
         if (playlist.tracks.isNotEmpty()) {
-            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
                 Button(
                     onClick = onDownloadAll,
                     contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
                 ) { Text("一键下载歌单（${playlist.tracks.size} 首）") }
-                Text(
-                    "全部加入下载队列，可在「下载」页查看进度",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier.weight(1f),
-                )
+                FilledTonalButton(
+                    onClick = {
+                        onDownloadSelected(playlist.tracks.filterIndexed { i, _ -> i in selectedIndices })
+                    },
+                    enabled = selectedIndices.isNotEmpty(),
+                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
+                ) { Text("下载选中歌曲（${selectedIndices.size} 首）") }
+                TextButton(onClick = {
+                    selectedIndices = if (allSelected) emptySet() else playlist.tracks.indices.toSet()
+                }) { Text(if (allSelected) "取消全选" else "全选") }
             }
+            Spacer(Modifier.height(2.dp))
+            Text(
+                "勾选歌曲行左侧复选框后点击「下载选中歌曲」，或直接一键下载整张歌单；均可在「下载」页查看进度",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
             Spacer(Modifier.height(8.dp))
         }
         if (playlist.tracks.isEmpty()) {
@@ -748,7 +783,17 @@ private fun PlaylistDetailContent(
                     items = playlist.tracks,
                     key = { index, song -> "$index-${song.uid}" },
                 ) { index, song ->
-                    SongRow(song = song, index = index + 1, onLyric = { onLyric(song) }, onDownload = { onDownload(song) })
+                    SongRow(
+                        song = song,
+                        index = index + 1,
+                        onLyric = { onLyric(song) },
+                        onDownload = { onDownload(song) },
+                        checkable = true,
+                        checked = index in selectedIndices,
+                        onToggleChecked = {
+                            selectedIndices = if (index in selectedIndices) selectedIndices - index else selectedIndices + index
+                        },
+                    )
                 }
             }
         }
@@ -756,7 +801,15 @@ private fun PlaylistDetailContent(
 }
 
 @Composable
-private fun SongRow(song: Song, index: Int? = null, onLyric: () -> Unit, onDownload: () -> Unit = {}) {
+private fun SongRow(
+    song: Song,
+    index: Int? = null,
+    onLyric: () -> Unit,
+    onDownload: () -> Unit = {},
+    checkable: Boolean = false,
+    checked: Boolean = false,
+    onToggleChecked: () -> Unit = {},
+) {
     ElevatedCard(
         modifier = Modifier.fillMaxWidth(),
         colors = CardDefaults.elevatedCardColors(containerColor = MaterialTheme.colorScheme.surface),
@@ -765,6 +818,12 @@ private fun SongRow(song: Song, index: Int? = null, onLyric: () -> Unit, onDownl
             modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
+            if (checkable) {
+                Checkbox(
+                    checked = checked,
+                    onCheckedChange = { onToggleChecked() },
+                )
+            }
             if (index != null) {
                 Text(
                     index.toString(),

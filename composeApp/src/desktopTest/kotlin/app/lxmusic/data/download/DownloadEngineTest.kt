@@ -419,4 +419,135 @@ class DownloadEngineTest {
             assertTrue(server.requests.count { it.path == "/ok" } == 1)
         }
     }
+
+    @Test
+    fun resumesPartialDownloadWithHttpRange206() = runBlocking {
+        val mp3 = AudioFixtures.mp3(320, 40)
+        val split = mp3.size / 2
+        LocalHttpServer { ex ->
+            when (ex.requestURI.path) {
+                "/audio" -> {
+                    val range = ex.requestHeaders.getFirst("Range")
+                    if (range == "bytes=$split-") {
+                        ex.respondBytes(
+                            mp3.copyOfRange(split, mp3.size),
+                            status = 206,
+                            contentType = "audio/mpeg",
+                            extraHeaders = mapOf("Content-Range" to "bytes $split-${mp3.size - 1}/${mp3.size}"),
+                        )
+                    } else {
+                        ex.respondBytes(mp3, contentType = "audio/mpeg")
+                    }
+                }
+                else -> ex.respondStatus(404)
+            }
+        }.use { server ->
+            val root = tempRoot()
+            val uid = "3468201620"
+            // 模拟上次中断遗留的断点：固定命名的 .part 包含前半段音频
+            fs.write(root / "tmp" / "dl-$uid-320k.part") { write(mp3, 0, split) }
+            val resolver = MusicUrlResolver { _, _, _, _, _ -> Result.success(server.url("/audio")) }
+            val result = engine(resolver).execute(
+                song(uid = uid, durationMs = 1044),
+                listOf(SourceChoice("s1", "wy", "网易云", setOf(LxQuality.Q320))),
+                config(root, preferred = listOf(LxQuality.Q320)),
+            )
+            assertEquals(DownloadStatus.SUCCESS, result.status, "warning=${result.warning} attempts=${result.attempts}")
+            assertTrue(
+                result.attempts.any { it.stage == "DOWNLOAD" && it.ok && it.httpStatus == 206 && it.reason.contains("断点续传") && it.reason.contains("$split") },
+                "attempts=${result.attempts}",
+            )
+            val req = server.requests.first { it.path == "/audio" }
+            assertEquals("bytes=$split-", req.header("Range"))
+            assertNull(req.header("Cookie"), "audio resume request must not carry cookie")
+            assertEquals(LxHttpDefaults.USER_AGENT, req.header("User-Agent"))
+            val out = fs.read(result.file!!.toPath()) { readByteArray() }
+            assertEquals("测试歌曲", TagFormat.readId3(out)!!.title)
+            // 成功后立即清理临时目录
+            assertTrue(fs.list(root / "tmp").isEmpty(), "temp must be cleaned after success: ${fs.list(root / "tmp")}")
+        }
+    }
+
+    @Test
+    fun serverIgnoringRangeFallsBackToFullOverwrite() = runBlocking {
+        val mp3 = AudioFixtures.mp3(320, 40)
+        val split = mp3.size / 2
+        LocalHttpServer { ex ->
+            when (ex.requestURI.path) {
+                "/audio" -> ex.respondBytes(mp3, contentType = "audio/mpeg") // 忽略 Range，始终返回 200 完整内容
+                else -> ex.respondStatus(404)
+            }
+        }.use { server ->
+            val root = tempRoot()
+            val uid = "3468201620"
+            fs.write(root / "tmp" / "dl-$uid-320k.part") { write(mp3, 0, split) }
+            val resolver = MusicUrlResolver { _, _, _, _, _ -> Result.success(server.url("/audio")) }
+            val result = engine(resolver).execute(
+                song(uid = uid, durationMs = 1044),
+                listOf(SourceChoice("s1", "wy", "网易云", setOf(LxQuality.Q320))),
+                config(root, preferred = listOf(LxQuality.Q320)),
+            )
+            assertEquals(DownloadStatus.SUCCESS, result.status, "warning=${result.warning} attempts=${result.attempts}")
+            val req = server.requests.first { it.path == "/audio" }
+            assertEquals("bytes=$split-", req.header("Range"))
+            assertTrue(result.attempts.none { it.stage == "DOWNLOAD" && it.ok && it.reason.contains("断点续传") }, "server ignored range, fresh full download expected")
+            assertTrue(fs.exists(result.file!!.toPath()))
+            assertTrue(fs.list(root / "tmp").isEmpty())
+        }
+    }
+
+    @Test
+    fun interruptedStreamKeepsPartialAndAutoRetriesWithRange() = runBlocking {
+        val mp3 = AudioFixtures.mp3(320, 40)
+        val split = mp3.size / 2
+        LocalHttpServer { ex ->
+            when (ex.requestURI.path) {
+                "/audio" -> {
+                    val range = ex.requestHeaders.getFirst("Range")
+                    if (range != null && range.startsWith("bytes=")) {
+                        val start = range.removePrefix("bytes=").substringBefore('-').toIntOrNull() ?: 0
+                        ex.respondBytes(
+                            mp3.copyOfRange(start, mp3.size),
+                            status = 206,
+                            contentType = "audio/mpeg",
+                            extraHeaders = mapOf("Content-Range" to "bytes $start-${mp3.size - 1}/${mp3.size}"),
+                        )
+                    } else {
+                        // 第一次：声明完整 Content-Length，只发送一半后强制断开连接
+                        ex.responseHeaders.set("Content-Type", "audio/mpeg")
+                        ex.responseHeaders.set("Content-Length", mp3.size.toString())
+                        ex.sendResponseHeaders(200, mp3.size.toLong())
+                        ex.responseBody.write(mp3, 0, split)
+                        ex.responseBody.flush()
+                        ex.close()
+                    }
+                }
+                else -> ex.respondStatus(404)
+            }
+        }.use { server ->
+            val root = tempRoot()
+            val resolver = MusicUrlResolver { _, _, _, _, _ -> Result.success(server.url("/audio")) }
+            val result = engine(resolver).execute(
+                song(uid = "3468201620", durationMs = 1044),
+                listOf(SourceChoice("s1", "wy", "网易云", setOf(LxQuality.Q320))),
+                config(root, preferred = listOf(LxQuality.Q320), retryCount = 1),
+            )
+            assertEquals(DownloadStatus.SUCCESS, result.status, "warning=${result.warning} attempts=${result.attempts}")
+            val audioReqs = server.requests.filter { it.path == "/audio" }
+            assertEquals(2, audioReqs.size, "expected one interrupted attempt + one resumed retry")
+            assertNull(audioReqs[0].header("Range"))
+            val range = audioReqs[1].header("Range")
+            assertTrue(range != null && range.startsWith("bytes=") && !range.startsWith("bytes=0-"), "retry must resume with Range, got $range")
+            assertTrue(
+                result.attempts.any { it.stage == "DOWNLOAD" && !it.ok && it.reason.contains("断点") },
+                "attempts=${result.attempts}",
+            )
+            assertTrue(
+                result.attempts.any { it.stage == "DOWNLOAD" && it.ok && it.httpStatus == 206 && it.reason.contains("断点续传") },
+                "attempts=${result.attempts}",
+            )
+            assertTrue(fs.exists(result.file!!.toPath()))
+            assertTrue(fs.list(root / "tmp").isEmpty(), "temp must be cleaned after success: ${fs.list(root / "tmp")}")
+        }
+    }
 }
