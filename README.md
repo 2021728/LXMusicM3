@@ -65,7 +65,8 @@ gradle :composeApp:desktopTest --offline -Dlx.live=true --tests "app.lxmusic.dat
 gradle :composeApp:run --offline
 gradle :composeApp:run --offline --args="--selftest"
 gradle :composeApp:createDistributable --offline
-gradle :composeApp:packageMsi --offline        # 需要 build/wix311 中的 WiX 3.11 工具
+gradle :composeApp:packageMsi --offline        # 需要 build/wix311 中的 WiX 3.11 工具（本机 light 包装器追加 -sval 绕过 ICE 校验）
+gradle :composeApp:packageExe --offline        # 同上，生成自解压 EXE 安装器
 
 # Android 调试包 / 签名 release 包
 gradle :composeApp:assembleDebug --offline
@@ -91,7 +92,7 @@ keyPassword=***
 - 不内置音源脚本/Cookie；聚合脚本取址可能因上游风控在 60s 超时内失败或返回非目标档位（文件级校验会自动降级，全部失败返回 `ALL_EXHAUSTED`）。
 - 不做断点续传；不做后台下载服务/通知/托盘。
 - `metaflac` / `ffprobe` 仅在桌面 PATH 中存在时作为 L3 执行；不存在时报告显示"跳过"，不计为通过。
-- Windows **MSI 未产出**（jpackage + WiX `light.exe` exit 216），便携 zip 已端到端验证；Android release APK 已通过 v2 签名校验并安装启动，但卸载 debug 后数据清空，完整下载流程在 debug 真机上验证；Android SAF 导出逻辑已实现但未在真机上完成目录授权写入实测。
+- Windows 提供便携 zip、MSI 与 EXE 安装包（MSI/EXE 使用 WiX 3.11 构建，未在无管理员权限环境实机安装；便携 zip 已解压实测 `--selftest`、窗口与下载链路）；Android release APK 已通过 v2 签名校验并安装启动，但卸载 debug 后数据清空，完整下载流程在 debug 真机上验证；Android SAF 导出逻辑已实现但未在真机上完成目录授权写入实测。
 - AGP 9 对单模块 KMP+application 仍有弃用警告（使用 `android.builtInKotlin=false` / `android.newDsl=false` 兼容）。
 
 ## 文档

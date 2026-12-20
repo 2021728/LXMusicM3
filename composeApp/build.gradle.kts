@@ -124,7 +124,7 @@ compose.desktop {
     application {
         mainClass = "app.lxmusic.MainKt"
         nativeDistributions {
-            targetFormats(TargetFormat.Msi)
+            targetFormats(TargetFormat.Exe, TargetFormat.Msi)
             packageName = "LXMusicM3"
             packageVersion = "0.1.0"
         }

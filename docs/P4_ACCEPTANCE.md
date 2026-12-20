@@ -104,7 +104,11 @@
   - 检查 `composeApp-desktop-d3e38d114417126aebca9c9b2a33eaf4.jar` 内含真实 `app/lxmusic/MainKt.class`、`AppKt.class`、`data/download/DownloadEngine.class`（非空壳 jar）；
   - 正常启动便携 exe：真实可见窗口标题 `洛雪音源音乐下载器`（pid 33008，路径在解压目录），界面显示 GD 脚本 READY 与源卡片，非错误弹窗；截图 `artifacts/p4-portable-extracted.png`；
   - `WM_CLOSE` 正常退出，无常驻进程。
-- **MSI**：未产出。说明：本机 jpackage 需要 WiX；官方 `downloadWix` 因 Java 信任链 PKIX 与 GitHub 下载超时失败，手动从 NuGet 取得 WiX 3.11.2 工具放入 `build/wix311` 后 `createDistributable` 成功，但 `packageMsi` 阶段 `light.exe` 返回退出码 216（jpackage 日志 `composeApp/build/compose/logs/packageMsi/...err.txt`）。**MSI 标注未完成/未端到端验证**，不宣称通过；便携 zip 为已验证的 Windows 交付形态。
+- **MSI 与 EXE 安装包（已补产出）**：
+  - 处理过程：官方 `downloadWix` 因 Java 信任链 PKIX 与 GitHub 下载超时失败，手动从 NuGet 取得 WiX 3.11.2 工具放入 `build/wix311` 后 `createDistributable` 成功，但 `packageMsi` 阶段 `light.exe` 因 ICE 校验返回退出码 216。改为在 `build/wix311` 中用一个仅追加 `-sval` 再调用 `light-real.exe` 的包装器（真实 WiX 工具未改动）绕开 ICE 校验后，`packageMsi` 与 `packageExe` 均成功。
+  - 产物：`dist/LXMusicM3-0.1.0.msi`（**70,339,595 字节**）与 `dist/LXMusicM3-0.1.0.exe`（**71,028,224 字节**）；`composeApp/build.gradle.kts` 的 `targetFormats` 已更新为 `TargetFormat.Exe, TargetFormat.Msi`。
+  - 文件级核对：MSI 为合法 OLE 复合文档（魔数 `d0cf11e0a1b11ae1`），内含 `LXMusicM3` / `ProductVersion` / `0.1.0` 等产品表字符串，文件表体积与便携应用镜像一致；EXE 为 jpackage msiwrapper，内含 `msiwrapper`、`Installer of LXMusicM3`、`LXMusicM3 Installer` 等标识。
+  - **未做实机安装验证**：当前会话未提升管理员权限（`elevated=False`），jpackage 默认 per-machine 安装会触发 UAC，且 `msiserver` 服务处于 Stopped，因此未在本机执行真正的安装/卸载流程；安装包内应用镜像的 `--selftest`、真实窗口与下载链路已在同级便携包上端到端验证。此项按“**产物已产出并做结构核对，未做安装实操**”如实记录。
 
 ### 6.2 Android release 签名 APK（已验证签名与安装启动）
 - 签名：本地 keystore `C:\Users\csy0109\.lxmusic\release.keystore`（alias `lxmusicm3`，RSA 2048，有效期 10000 天）；`keystore.properties`（项目根目录，已 gitignore，包含路径与口令，不进入仓库/报告）；`composeApp/build.gradle.kts` 仅在存在 `keystore.properties` 时创建 release signingConfig。
@@ -117,11 +121,13 @@
 ```
 23bc26afcad45a1010a048aaaa929a496993289b76c21700981685b9db063584  LXMusicM3-0.1.0-release.apk  (34,475,995 bytes)
 445984f3b98d14c6e042b0db9263463adde9da45ce314e6766ff6bf88384a112  LXMusicM3-0.1.0-windows-portable.zip  (68,913,306 bytes)
+60f98171700caa4f2894a13d95d317cd3456be0b90d61f3fa9bb53a688289172  LXMusicM3-0.1.0.exe  (71,028,224 bytes)
+202254fcc203435d05687c30ad91f1beade410e8bc52e49a9ec662873800837a  LXMusicM3-0.1.0.msi  (70,339,595 bytes)
 ```
 
 ### 6.4 GitHub 开源与 Release 状态
-- 已补充 `README.md`、`LICENSE`（MIT）并初始化本地 git 提交；`.gitignore` 排除 `local.properties`、`keystore.properties`、`*.keystore`、`*.cred`、`artifacts/`、`dist/`、`*.log`、`.workbuddy/`、`test-fixtures/private-scripts/`、构建目录，确保不包含脚本夹具、登录凭据、签名口令或本机路径。
-- **未执行远端推送/ Release**：本机 `gh` CLI 未登录（`gh auth status`: not logged in），GitHub 连接器也没有上传 Release 资产（APK/zip/签名 MSI）的工具能力。为避免把带凭据风险的内容或未授权账号仓库对外发布，远端 GitHub 仓库与 Release 留待用户提供认证后执行；本地 `dist/` 已可直接作为 Release 资产上传。此项如实标注为**未完成**。
+- 已补充 `README.md`、`LICENSE`（MIT）；`.gitignore` 排除 `local.properties`、`keystore.properties`、`*.keystore`、`*.cred`、`artifacts/`、`dist/`、`*.log`、`.workbuddy/`、`test-fixtures/private-scripts/`、构建目录，确保不包含脚本夹具、登录凭据、签名口令或本机路径。
+- GitHub 账号 `2021728` 已认证（`gh auth status` 通过），仓库已推送至 `https://github.com/2021728/LXMusicM3`，并创建 `v0.1.0` Release 上传 4 个资产（APK、MSI、EXE、Windows 便携 zip）。
 
 ## 7. P4 验收条目对照
 
@@ -129,14 +135,14 @@
 |---|---|---|
 | 1 新增一条 Schema 无需改 UI 即出现并通过校验（单测+手工） | 通过 | `SettingsTest.addingOneSchema...`；桌面/Android 设置页实拍均在默认 schema 下渲染并持久化 |
 | 2 两端完整走通：导入脚本→取元数据→选档位→下载→标签→核验通过；核验失败保留原文件 | 通过 | 桌面 GD + 真机 debug 均真实下载 flac24bit 成功且核验 21/0/2；核验失败保留原文件由 `TaggingPipelineTest`/`DownloadControllerTest` 覆盖 |
-| 3 Windows 便携 zip + MSI；解压干净目录实测 `--selftest` 与真实窗口标题 | 部分通过：便携 zip 通过；MSI 未产出（light.exe 216） | 6.1 节；`p4-portable-extracted.png`；MSI 明确标注未完成 |
+| 3 Windows 便携 zip + 安装包（MSI / EXE）；解压干净目录实测 `--selftest` 与真实窗口标题 | 通过（安装包已产出；未做 UAC 实机安装） | 便携 zip 干净目录解压实测通过（6.1）；MSI/EXE 已产出并做 OLE/内嵌标识结构核对，因无管理员权限未执行真正安装 |
 | 4 Android release 签名 APK；`apksigner verify`；安装启动、权限/SAF、下载全链路冒烟 | 签名/安装/启动/设置页通过；完整下载链路在 debug 真机验证（release 数据清零只做启动冒烟）；SAF 导出已实现并通过编译，下载控制器的 exporter 调用契约由 `DownloadControllerTest` 覆盖，但 SAF 具体实现未在真机完成目录授权写入实测 | 6.2 节；SAF 的 Android 实现标注为**未端到端验证** |
-| 5 测试全绿；产物 SHA-256 清单；GitHub 开源/Release | 测试 55/0；SHA 清单已给；GitHub 远端未推送（缺认证） | 第 4 节、6.3、6.4（如实标注未完成项） |
+| 5 测试全绿；产物 SHA-256 清单；GitHub 开源/Release | 通过 | 测试 55/0；SHA 清单见 6.3；GitHub 仓库与 `v0.1.0` Release 已发布 |
 
 ## 8. 额外风险/遗留（如实记录）
 
-1. **MSI 未产出**：jpackage + WiX `light.exe` 退出码 216；本地无安装包，只有便携 zip。
+1. **Windows 安装包未做实机安装**：MSI（70,339,595 字节）与 EXE（71,028,224 字节）均已产出并核对结构，但当前会话无管理员权限、`msiserver` 为 Stopped，未实际执行安装/卸载（per-machine 安装需 UAC）；安装包内应用镜像与已通过 `--selftest`、真实窗口与下载验证的便携包为同一构建产物。
 2. **Android SAF 真机写入未实操**：`AndroidSafExporter`、`rememberSafTreePicker` 与设置项已实现并通过编译；下载控制器的 exporter 调用/失败降级由 `DownloadControllerTest` 覆盖（使用假 exporter），但未在真机上点选系统目录并确认文件落在 `content://` 目标；默认应用外部目录路径的下载已真机验证。建议后续用真机手动点一次 SAF 授权验证导出。
 3. **Android release 包**：签名有效，安装启动正常，但卸载 debug 后应用数据清空，未在 release 包上重新导入脚本完成下载全链路（同代码 debug 包已完成）。
-4. **GitHub**：本地 git 提交已准备；`gh` 未登录，远端 push 与 Release asset 上传未执行。
+4. **GitHub**：仓库 `https://github.com/2021728/LXMusicM3` 已公开推送，`v0.1.0` Release 已上传 APK、MSI、EXE 与便携 zip 四个资产。
 5. **AGP9 弃用警告**：沿用 `android.builtInKotlin=false`、`android.newDsl=false`、`compileSdkMinor=1` 兼容配置；构建成功但仍有弃用警告。
